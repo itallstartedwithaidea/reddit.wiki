@@ -1,43 +1,134 @@
 # Troubleshooting
 
+> **Updated April 7, 2026** — Added html-validate `<30` bug, validate.ts deployment gap, CI secrets sync issue.
+
 ## Known Bugs (Fixed)
 
-### BUG: `initDb` crashes with "incomplete input: SQLITE_ERROR"
+### BUG: html-validate fails on AI-generated `<30` in prose text (April 7, 2026)
 
-**Root cause**: D1's `db.exec()` fails when bundled TypeScript passes multi-statement SQL. The Wrangler bundler breaks the multi-line template literal, sending only the first line (`CREATE TABLE IF NOT EXISTS posts (`) to SQLite.
+**Root cause:** Claude generates text like `<30 monthly conversions` where `<30` is parsed by `html-validate` as an HTML tag opening, causing `parser-error`. This blocked all 4 blog post deployments on April 6-7.
 
-**Symptoms**: Pipeline returns `postsSeen: 0` instantly (~200ms), no entries in `run_log`, and the outer `try/catch` silently swallows the error.
-
-**Fix**: Split the single `db.exec()` call into three separate `db.prepare().run()` calls — one per table. Each statement is self-contained and survives bundling.
-
-```typescript
-// BROKEN — db.exec() with multi-statement SQL
-await db.exec(`CREATE TABLE IF NOT EXISTS posts (...); CREATE TABLE IF NOT EXISTS budget (...);`);
-
-// FIXED — individual prepare().run() calls
-await db.prepare(`CREATE TABLE IF NOT EXISTS posts (...)`).run();
-await db.prepare(`CREATE TABLE IF NOT EXISTS budget (...)`).run();
-await db.prepare(`CREATE TABLE IF NOT EXISTS run_log (...)`).run();
+**Symptoms:** CI passes tests but fails at the `html-validate` step with:
 ```
+305:65  error  failed to tokenize "</li>\n<li>...", expected attribute, ">" or "/>"  parser-error
+```
+
+**Impact:** Blog engine commits posts to GitHub, but CI fails and Cloudflare Pages never deploys. All posts return 404.
+
+**Fix (3-layer defense):**
+
+1. **Prompt hardening** — Added explicit instructions to Claude:
+   ```
+   IMPORTANT HTML RULES:
+   - Use &lt; and &gt; instead of < and > in prose text
+   - Use &amp; instead of bare & in text
+   - All HTML tags must be properly closed
+   ```
+
+2. **Post-process sanitizer** in `generate.ts`:
+   ```typescript
+   function sanitizeBodyHtml(html: string): string {
+     return html
+       .replace(/<(\d)/g, '&lt;$1')
+       .replace(/<(=\s)/g, '&lt;$1');
+   }
+   ```
+
+3. **Pre-publish validation** in `validate.ts`:
+   ```typescript
+   const badAngleBrackets = stripped.match(/<\d|<=\s/g);
+   if (badAngleBrackets) {
+     errors.push(`Unescaped "<" in text content...`);
+   }
+   ```
+
+**Prevention:** The sanitizer in Layer 2 auto-fixes the pattern even if Claude ignores the prompt instruction. The validator in Layer 3 rejects the article if both fail. CI's `html-validate` is the final gate.
+
+---
+
+### BUG: validate.ts structural checks never deployed to worker (April 6-7, 2026)
+
+**Root cause:** The `validateHtmlStructure()` and `validateHtmlStructureWarnings()` functions were added to `validate.ts` and committed to GitHub on April 6, but the blog-engine worker was not redeployed with the new code. The last code deployment was at 01:51 UTC, but the validate.ts changes were committed at ~20:44 UTC. Only a secret change (not a code redeploy) happened afterward.
+
+**Symptoms:** The blog engine publishes HTML that the validate.ts checks _should_ catch, but doesn't — because the deployed worker is running old code without those checks.
+
+**Fix:** Manually redeploy the worker after code changes:
+```bash
+npx wrangler deploy -c workers/blog-engine/wrangler.toml
+```
+
+**Prevention:** Always run `wrangler deploy` after modifying worker source code. CI deploys the static site (Cloudflare Pages) but does NOT redeploy Workers. Worker deployments are separate.
+
+---
+
+### BUG: CI pipeline blocked for 2+ days by unescaped `<` in manual blog post
+
+**Root cause:** In `blog/articles/16-miniagent-linkedin-post.html`, the text `<200 unique texts` contained an unescaped `<` that `html-validate` parsed as a tag.
+
+**Fix:** Escaped to `&lt;200 unique texts`. Also added the structural validation in `validate.ts` and `sanitizeBodyHtml()` in `generate.ts` to prevent this class of error in automated posts.
+
+---
+
+### BUG: CI deploy fails — "Project not found" (April 6, 2026)
+
+**Root cause:** The `wrangler pages deploy` command used `--project-name=googleadsagent-site` but the actual Cloudflare Pages project is named `googleadsagent`.
+
+**Fix:** Updated both `ci.yml` and `package.json` deploy scripts:
+```bash
+npx wrangler pages deploy . --project-name=googleadsagent
+```
+
+**Discovery:** Run `npx wrangler pages project list` to find the correct project name.
+
+---
+
+### BUG: CI deploy fails — CLOUDFLARE_API_TOKEN not set as GitHub secret
+
+**Root cause:** The `CLOUDFLARE_API_TOKEN` existed in the local `.env` file but was never configured as a GitHub Actions secret.
+
+**Fix:**
+```bash
+gh secret set CLOUDFLARE_API_TOKEN < .env  # or paste the token
+```
+
+---
+
+### BUG: CRON_SECRET mismatch across GitHub, Pages, and Workers (April 6, 2026)
+
+**Root cause:** The `CRON_SECRET` was set independently in each location (GitHub Actions, Cloudflare Pages, blog-engine worker, cron-scheduler worker) with potentially different values. Secrets set via `wrangler secret put` cannot be read back.
+
+**Fix:** Generated a single new secret and set it everywhere:
+```bash
+NEW_SECRET=$(openssl rand -hex 32)
+gh secret set CRON_SECRET --body "$NEW_SECRET"
+echo "$NEW_SECRET" | npx wrangler pages secret put CRON_SECRET --project-name=googleadsagent
+echo "$NEW_SECRET" | npx wrangler secret put CRON_SECRET -c workers/blog-engine/wrangler.toml
+echo "$NEW_SECRET" | npx wrangler secret put CRON_SECRET -c workers/cron-scheduler/wrangler.toml
+```
+
+---
+
+### BUG: initDb crashes with "incomplete input: SQLITE_ERROR"
+
+**Root cause:** D1's `db.exec()` fails when bundled TypeScript passes multi-statement SQL.
+
+**Fix:** Split into three separate `db.prepare().run()` calls — one per table.
+
+---
 
 ### BUG: SearchAPI key mismatch — "Invalid API key"
 
-**Root cause**: The Cloudflare Pages project had a stale/wrong `SEARCHAPI_KEY` environment variable. When secrets were transferred from Pages to the blog-engine worker, the invalid key was copied.
+**Root cause:** Stale `SEARCHAPI_KEY` copied from Pages to the blog-engine worker.
 
-**Symptoms**: `discoverThreads()` returns 0 threads even though the API test succeeds with a simple `?q=test` query. The SearchAPI returns `{"error": "Invalid API key."}` for the actual Reddit queries.
+**Fix:** Retrieved the working key from `buddy-agent` and set it on both the worker and Pages project.
 
-**Fix**: The working key was on the `buddy-agent` worker. Retrieved it via a temporary authenticated endpoint and set it on both the blog-engine worker and the Pages project using `wrangler secret put SEARCHAPI_KEY`.
-
-**Prevention**: Always verify API keys after transfer by running a diagnostic:
-```bash
-curl "https://blog-engine.YOUR_SUBDOMAIN.workers.dev/status?key=YOUR_CRON_SECRET"
-```
+---
 
 ### BUG: Notifications using Resend (not configured)
 
-**Root cause**: The original `notify.ts` used the Resend API for email and SMS. But the deployment environment uses Gmail API via Google OAuth for all email delivery — Resend was never set up.
+**Root cause:** Original `notify.ts` used Resend API, but the platform uses Gmail API via Google OAuth.
 
-**Fix**: Rewrote notifications to call `/api/blog-notify` on the Pages site, which uses the admin's existing Google OAuth connection to send email via Gmail API and SMS via AT&T's email-to-text gateway (`number@txt.att.net`). No new services required.
+**Fix:** Rewrote to call `/api/blog-notify` which uses existing Gmail connection.
 
 ---
 
@@ -45,86 +136,83 @@ curl "https://blog-engine.YOUR_SUBDOMAIN.workers.dev/status?key=YOUR_CRON_SECRET
 
 ### Posts returning 404 after publish
 
-**Cause**: Cloudflare Pages hasn't deployed yet, or the deploy failed.
+**Cause:** CI pipeline failed (usually `html-validate`) or Cloudflare Pages hasn't deployed yet.
 
-**Solution**: The engine's verification step retries 5 times over ~3 minutes. If all retries fail, the post is marked as `failed` and you get an error email. Check:
+**Solution:**
 
-1. Your Cloudflare Pages dashboard for deploy status
-2. The `run_log` table: `wrangler d1 execute blog-tracker --remote --command "SELECT * FROM run_log ORDER BY id DESC LIMIT 5"`
-3. The `posts` table: `wrangler d1 execute blog-tracker --remote --command "SELECT reddit_id, slug, status, error_message FROM posts WHERE status = 'failed'"`
+1. Check CI status: `gh run list --limit 5`
+2. If CI failed, check which step: `gh run view <RUN_ID> --log-failed`
+3. Common failures: unescaped `<` in generated HTML (see Bug #1 above)
+4. The engine's verification step retries 5 times over ~3 minutes
+5. If all retries fail, the post is marked `failed` and you get an error email
 
-### SearchAPI returning empty results
+### Budget cap reached
 
-**Cause**: Rate limit hit, invalid API key, or search queries not finding relevant threads.
+**Cause:** Daily (4/day) or monthly ($50) limit hit.
 
-**Solution**:
-- Verify the key works: `curl "https://www.searchapi.io/api/v1/search?engine=google&q=test&api_key=YOUR_KEY&num=1"`
-- Check your SearchAPI usage at [searchapi.io/dashboard](https://www.searchapi.io/)
-- The engine handles 429s gracefully and moves on
-- If consistently empty, add more search queries in `src/ingest.ts` `SEARCH_QUERIES` array
+**Solution:**
+```bash
+curl "https://blog-engine.john-fae.workers.dev/status" \
+  -H "X-Cron-Secret: YOUR_SECRET"
+```
 
-### Claude generation failing
-
-**Cause**: API key invalid, rate limit, or model unavailable.
-
-**Solution**:
-- Verify your key: `curl https://api.anthropic.com/v1/messages -H "x-api-key: YOUR_KEY" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" -d '{"model":"claude-sonnet-4-20250514","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}'`
-- The error is logged in the `posts` table `error_message` column
+Reset daily count (start of next UTC day) or monthly spend:
+```sql
+UPDATE budget SET total_cost_usd = 0 WHERE month = '2026-04'
+```
 
 ### Email/SMS not arriving
 
-**Cause**: Gmail OAuth token expired or admin session missing from KV.
+**Cause:** Gmail OAuth token expired or `CRON_SECRET` mismatch.
 
-**Solution**:
-- Test the notification endpoint directly:
+**Solution:**
 ```bash
 curl -X POST "https://googleadsagent.ai/api/blog-notify" \
   -H "X-Cron-Secret: YOUR_SECRET" \
   -H "Content-Type: application/json" \
   -d '{"type":"published","title":"Test Notification","url":"https://googleadsagent.ai/blog/test"}'
 ```
-- If you get a token refresh error, re-authenticate via Buddy (this refreshes the admin OAuth session)
-- For SMS, verify your carrier gateway:
-  - AT&T: `number@txt.att.net`
-  - T-Mobile: `number@tmomail.net`
-  - Verizon: `number@vtext.com`
 
-### Budget cap reached
+### Worker not running latest code
 
-**Cause**: Monthly spend exceeded `MAX_MONTHLY_USD`.
+**Cause:** Code was committed and pushed to GitHub, but the Worker was not redeployed. CI only deploys Pages, not Workers.
 
-**Solution**: Check status: `curl "https://your-worker.workers.dev/status?key=YOUR_SECRET"`
+**Solution:**
+```bash
+npx wrangler deploy -c workers/blog-engine/wrangler.toml
+```
 
-Reset manually if needed:
-```sql
-wrangler d1 execute blog-tracker --remote --command "UPDATE budget SET total_cost_usd = 0 WHERE month = '2026-04'"
+Verify:
+```bash
+npx wrangler deployments list -c workers/blog-engine/wrangler.toml
 ```
 
 ### Posts stuck in "generating" status
 
-**Cause**: Worker crashed or timed out during generation.
+**Cause:** Worker crashed or timed out during generation.
 
-**Solution**: The engine automatically resets stale "generating" posts (older than 2 hours) to "queued" on each run. You can also reset manually:
-
-```sql
-wrangler d1 execute blog-tracker --remote --command "UPDATE posts SET status = 'queued' WHERE status = 'generating'"
-```
+**Solution:** The engine automatically resets stale "generating" posts (older than 2 hours) to "queued" on each run.
 
 ## Useful D1 Queries
 
 ```bash
 # All published posts
-wrangler d1 execute blog-tracker --remote --command "SELECT title, slug, published_at FROM posts WHERE status = 'published' ORDER BY published_at DESC"
+wrangler d1 execute blog-tracker --remote -c workers/blog-engine/wrangler.toml \
+  --command "SELECT title, slug, published_at FROM posts WHERE status = 'published' ORDER BY published_at DESC"
 
 # Failed posts with errors
-wrangler d1 execute blog-tracker --remote --command "SELECT reddit_id, title, error_message FROM posts WHERE status = 'failed'"
+wrangler d1 execute blog-tracker --remote -c workers/blog-engine/wrangler.toml \
+  --command "SELECT reddit_id, title, error_message FROM posts WHERE status = 'failed'"
 
 # Monthly spend
-wrangler d1 execute blog-tracker --remote --command "SELECT * FROM budget ORDER BY month DESC LIMIT 3"
+wrangler d1 execute blog-tracker --remote -c workers/blog-engine/wrangler.toml \
+  --command "SELECT * FROM budget ORDER BY month DESC LIMIT 3"
 
 # Recent runs
-wrangler d1 execute blog-tracker --remote --command "SELECT run_id, trigger_type, posts_seen, posts_published, posts_failed, error FROM run_log ORDER BY id DESC LIMIT 10"
+wrangler d1 execute blog-tracker --remote -c workers/blog-engine/wrangler.toml \
+  --command "SELECT run_id, trigger_type, posts_seen, posts_published, posts_failed, error FROM run_log ORDER BY id DESC LIMIT 10"
 
 # Topic distribution
-wrangler d1 execute blog-tracker --remote --command "SELECT topic_cluster, COUNT(*) as cnt FROM posts WHERE status = 'published' GROUP BY topic_cluster ORDER BY cnt DESC"
+wrangler d1 execute blog-tracker --remote -c workers/blog-engine/wrangler.toml \
+  --command "SELECT topic_cluster, COUNT(*) as cnt FROM posts WHERE status = 'published' GROUP BY topic_cluster ORDER BY cnt DESC"
 ```
