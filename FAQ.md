@@ -26,7 +26,7 @@ No. Three layers prevent duplicates:
 
 ### What AI model does it use?
 
-Claude Sonnet (`claude-sonnet-4-20250514`) via the Anthropic API with 8,000 max output tokens.
+Claude Sonnet (`claude-sonnet-5-5`) via the Anthropic API with 16,000 max output tokens.
 
 ## Content & SEO
 

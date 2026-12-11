@@ -128,7 +128,7 @@ Keyword-based scoring across 12 PPC clusters. Each cluster has 10-15 keywords. T
 ### generate.ts — Article Generation
 
 - Builds a detailed prompt with thread context, topic cluster, and HTML escaping rules
-- Calls Claude (`claude-sonnet-4-20250514`) with 8,000 max tokens
+- Calls Claude (`claude-sonnet-5-5`) with 16,000 max tokens
 - Parses the response for body HTML and a `<!--META:{...}-->` JSON block
 - **Post-processes via `sanitizeBodyHtml()`** to escape `<digit` and `<=` patterns
 - Finds related posts via Vectorize similarity
